@@ -25,7 +25,10 @@ bool MidiParser::Parse(uint8_t byte, MidiEvent* event_out)
     // reset parser when status byte is received
     bool did_parse = false;
 
-    if((byte & kStatusByteMask) && pstate_ != ParserSysEx)
+    // Any status byte ends a SysEx (MIDI 1.0; real-time bytes returned
+    // above). Only 0xF7 completes it; any other drops the unfinished SysEx,
+    // so a stray 0xF0 costs one message, not the stream.
+    if((byte & kStatusByteMask) && (pstate_ != ParserSysEx || byte != 0xF7))
     {
         pstate_ = ParserEmpty;
     }
@@ -80,10 +83,10 @@ bool MidiParser::Parse(uint8_t byte, MidiEvent* event_out)
                 incoming_message_.type    = running_status_;
                 incoming_message_.data[0] = byte & kDataByteMask;
                 //check for single byte running status, really this only applies to channel pressure though
+                // running status is always a channel message, so a stale
+                // sc_type from an earlier System Common must not count here
                 if(running_status_ == ChannelPressure
-                   || running_status_ == ProgramChange
-                   || incoming_message_.sc_type == MTCQuarterFrame
-                   || incoming_message_.sc_type == SongSelect)
+                   || running_status_ == ProgramChange)
                 {
                     //Send the single byte update
                     pstate_ = ParserEmpty;
@@ -97,16 +100,21 @@ bool MidiParser::Parse(uint8_t byte, MidiEvent* event_out)
                 {
                     pstate_ = ParserHasData0; //we need to get the 2nd byte yet.
                 }
+                SetChannelMode();
             }
             break;
         case ParserHasStatus:
             if((byte & kStatusByteMask) == 0)
             {
                 incoming_message_.data[0] = byte & kDataByteMask;
-                if(running_status_ == ChannelPressure
-                   || running_status_ == ProgramChange
-                   || incoming_message_.sc_type == MTCQuarterFrame
-                   || incoming_message_.sc_type == SongSelect)
+                const bool sys_common
+                    = incoming_message_.type == SystemCommon;
+                if((!sys_common
+                    && (running_status_ == ChannelPressure
+                        || running_status_ == ProgramChange))
+                   || (sys_common
+                       && (incoming_message_.sc_type == MTCQuarterFrame
+                           || incoming_message_.sc_type == SongSelect)))
                 {
                     //these are just one data byte, so we short circuit back to start
                     pstate_ = ParserEmpty;
@@ -121,15 +129,8 @@ bool MidiParser::Parse(uint8_t byte, MidiEvent* event_out)
                     pstate_ = ParserHasData0;
                 }
 
-                //ChannelModeMessages (reserved Control Changes)
-                if(running_status_ == ControlChange
-                   && incoming_message_.data[0] > 119)
-                {
-                    incoming_message_.type    = ChannelMode;
-                    running_status_           = ChannelMode;
-                    incoming_message_.cm_type = static_cast<ChannelModeType>(
-                        incoming_message_.data[0] - 120);
-                }
+                if(!sys_common)
+                    SetChannelMode();
             }
             else
             {
@@ -187,6 +188,19 @@ bool MidiParser::Parse(uint8_t byte, MidiEvent* event_out)
     }
 
     return did_parse;
+}
+
+// ChannelModeMessages (reserved Control Changes 120-127). Only the message
+// changes type: running status stays ControlChange, or every later CC sent
+// under running status would arrive as a Channel Mode message.
+void MidiParser::SetChannelMode()
+{
+    if(running_status_ == ControlChange && incoming_message_.data[0] > 119)
+    {
+        incoming_message_.type    = ChannelMode;
+        incoming_message_.cm_type = static_cast<ChannelModeType>(
+            incoming_message_.data[0] - 120);
+    }
 }
 
 void MidiParser::Reset()

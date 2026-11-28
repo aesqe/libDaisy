@@ -39,6 +39,8 @@ class MidiParser
     void Reset();
 
   private:
+    void SetChannelMode();
+
     enum ParserState
     {
         ParserEmpty,

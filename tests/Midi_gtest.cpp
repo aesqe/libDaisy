@@ -511,10 +511,11 @@ TEST_F(MidiTest, systemRealTime)
 
 TEST_F(MidiTest, systemExclusive)
 {
+    // SysEx data bytes are 7-bit: a byte with bit 7 set would end it
     uint8_t msgs[135];
     for(int i = 0; i < 135; i++)
     {
-        msgs[i] = (uint8_t)i;
+        msgs[i] = (uint8_t)(i & 0x7F);
     }
 
     // short message
@@ -926,5 +927,99 @@ TEST_F(MidiTest, singleByteRunningStatusTest)
         EXPECT_EQ(progChange.program, i);
     }
 
+    EXPECT_FALSE(midi.HasEvents());
+}
+// ================ Byte-loss recovery ================
+// One corrupted or lost byte on a DIN line must cost at most the message it
+// hit. Each test below is a single bad byte that used to silence or garble
+// every later Control Change until the sender happened to send something
+// unrelated.
+
+/** A status byte ends an unterminated SysEx (MIDI 1.0: any status byte
+ *  but real-time ends it). A stray 0xF0 must not swallow what follows. */
+TEST_F(MidiTest, statusByteEndsUnterminatedSysex)
+{
+    uint8_t msgs[] = {0xF0, 0x12, 0x34, 0xB0, 0x10, 0x40};
+    Parse(msgs, sizeof(msgs));
+    ASSERT_TRUE(midi.HasEvents());
+    MidiEvent event = midi.PopEvent();
+    EXPECT_EQ(event.type, ControlChange);
+    EXPECT_EQ(event.AsControlChange().control_number, 0x10);
+    EXPECT_EQ(event.AsControlChange().value, 0x40);
+    EXPECT_FALSE(midi.HasEvents());
+}
+
+/** A terminated SysEx still arrives whole after the change above. */
+TEST_F(MidiTest, sysexEndStillTerminates)
+{
+    uint8_t   msgs[] = {0x01, 0x02, 0x03};
+    MidiEvent event  = ParseAndPopSysex(msgs, sizeof(msgs));
+    EXPECT_EQ(event.type, SystemCommon);
+    EXPECT_EQ(event.sc_type, SystemExclusive);
+    EXPECT_EQ(event.sysex_message_len, 3u);
+    EXPECT_FALSE(midi.HasEvents());
+}
+
+/** Under running status, a CC 120-127 must not turn every later CC into a
+ *  Channel Mode message. */
+TEST_F(MidiTest, channelModeDoesNotStickToRunningStatus)
+{
+    uint8_t mode[] = {0xB0, 122, 127};
+    Parse(mode, sizeof(mode));
+    ASSERT_TRUE(midi.HasEvents());
+    EXPECT_EQ(midi.PopEvent().type, ChannelMode);
+
+    uint8_t   running[] = {0x10, 0x40};
+    MidiEvent event     = ParseAndPop(running, sizeof(running));
+    EXPECT_EQ(event.type, ControlChange);
+    EXPECT_EQ(event.AsControlChange().control_number, 0x10);
+    EXPECT_EQ(event.AsControlChange().value, 0x40);
+    EXPECT_FALSE(midi.HasEvents());
+}
+
+/** A one-data-byte System Common message (MTC quarter frame, song select)
+ *  must not make later Control Changes parse as one-byte messages. */
+TEST_F(MidiTest, systemCommonDoesNotStickToChannelMessages)
+{
+    uint8_t mtc[] = {0xF1, 0x00};
+    Parse(mtc, sizeof(mtc));
+    ASSERT_TRUE(midi.HasEvents());
+    midi.PopEvent();
+
+    uint8_t   cc[]  = {0xB0, 0x10, 0x40};
+    MidiEvent event = ParseAndPop(cc, sizeof(cc));
+    EXPECT_EQ(event.type, ControlChange);
+    EXPECT_EQ(event.AsControlChange().control_number, 0x10);
+    EXPECT_EQ(event.AsControlChange().value, 0x40);
+    EXPECT_FALSE(midi.HasEvents());
+}
+
+/** A CC 120-127 sent under running status is still a Channel Mode message. */
+TEST_F(MidiTest, channelModeUnderRunningStatus)
+{
+    uint8_t msgs[] = {0xB0, 0x10, 0x40, 123, 0};
+    Parse(msgs, sizeof(msgs));
+    ASSERT_TRUE(midi.HasEvents());
+    EXPECT_EQ(midi.PopEvent().type, ControlChange);
+    ASSERT_TRUE(midi.HasEvents());
+    MidiEvent event = midi.PopEvent();
+    EXPECT_EQ(event.type, ChannelMode);
+    EXPECT_EQ(event.AsChannelMode().event_type, AllNotesOff);
+    EXPECT_FALSE(midi.HasEvents());
+}
+
+/** The same stale sc_type must not split CCs sent under running status. */
+TEST_F(MidiTest, systemCommonDoesNotStickToRunningStatus)
+{
+    uint8_t msgs[] = {0xB0, 0x10, 0x40, 0xF1, 0x00};
+    Parse(msgs, sizeof(msgs));
+    while(midi.HasEvents())
+        midi.PopEvent();
+
+    uint8_t   running[] = {0x11, 0x41};
+    MidiEvent event     = ParseAndPop(running, sizeof(running));
+    EXPECT_EQ(event.type, ControlChange);
+    EXPECT_EQ(event.AsControlChange().control_number, 0x11);
+    EXPECT_EQ(event.AsControlChange().value, 0x41);
     EXPECT_FALSE(midi.HasEvents());
 }
